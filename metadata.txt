@@ -1,0 +1,20 @@
+[general]
+name=Topology Checker & Fixer
+qgisMinimumVersion=3.0
+qgisMaximumVersion=5.99
+description=Interactive topology checker, map diagnostics, and automated batch fixer for vector layers.
+version=1.0
+author=Alex J. B. Andrade
+email=alexgeogis@gmail.com
+tags=vector, topology, quality, geometry, editing, audit, fixer
+about=Topology Checker & Fixer is an advanced QGIS plugin designed for comprehensive topological auditing, visual map diagnostics, and automated batch remediation of vector layers (points, lines, and polygons). Built entirely with native PyQGIS.
+category=Vector
+plugin_type=Python
+icon=icon.png
+experimental=False
+deprecated=False
+hasProcessingProvider=no
+supportsQt6=True
+repository=https://github.com/alexgeogis/topology-checker-and-fixer
+tracker=https://github.com/alexgeogis/topology-checker-and-fixer/issues
+homepage=https://github.com/alexgeogis/topology-checker-and-fixer
