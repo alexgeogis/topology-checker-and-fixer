@@ -2485,13 +2485,160 @@ class QGISTopologyFixerDock(QDockWidget):
         Deteção Sênior Exata de Lacunas Topológicas (OGC / QGIS / ArcGIS / Mapshaper):
         1. Método 1 (Nativo QGIS QgsGeometryCheckNoGaps): Extração direta de anéis interiores fechados (holes em unaryUnion).
            Captura 100% das lacunas completamente cercadas por feições contíguas (pátios internos, buracos cadastrais).
-        2. Método 2 (Exact Pairwise Slit Engine): Extração cirúrgica de fendas paralelas entre feições vizinhas (0 < d <= 2.0m),
-           delimitadas estritamente ao domínio mútuo de projeção enfrentado (clip_box) com tampas retas (cap_style=2, join_style=2).
-           Zero figuras estranhas, zero triângulos de buffer e zero falsos positivos nas extremidades exteriores!
+        2. Método 2 (Direct Vertex-to-Vertex Facing Engine): Extração exata de fendas abertas entre feições vizinhas (0 < d <= 2.0m),
+           ligando diretamente os vértices reais enfrentados de cada estrema nas extremidades — sem buffers e sem recortes por caixa axial.
         """
         gaps = []
         if not feats or len(feats) < 2:
             return gaps
+
+        def _extract_rings_pts(geom):
+            rings = []
+            if not geom or geom.isEmpty():
+                return rings
+            wkb_f = QgsWkbTypes.flatType(geom.wkbType())
+            if wkb_f == QgsWkbTypes.Type.Polygon:
+                for ring in geom.asPolygon():
+                    if ring and len(ring) >= 3:
+                        rings.append(ring)
+            elif wkb_f == QgsWkbTypes.Type.MultiPolygon:
+                for poly in geom.asMultiPolygon():
+                    for ring in poly:
+                        if ring and len(ring) >= 3:
+                            rings.append(ring)
+            return rings
+
+        def _facing_chains(geom_src, geom_other, dist_limit):
+            chains = []
+            for ring in _extract_rings_pts(geom_src):
+                n_pts = len(ring)
+                seg_flags = []
+                for i in range(n_pts - 1):
+                    p_a = ring[i]
+                    p_b = ring[i + 1]
+                    seg_len = math.hypot(p_b.x() - p_a.x(), p_b.y() - p_a.y())
+                    if seg_len <= 1e-12:
+                        seg_flags.append(False)
+                        continue
+                    seg_geom = QgsGeometry.fromPolylineXY([p_a, p_b])
+                    try:
+                        d_seg = seg_geom.distance(geom_other)
+                    except Exception:
+                        d_seg = 999.0
+                    if d_seg > dist_limit:
+                        seg_flags.append(False)
+                        continue
+                    try:
+                        pt_s = seg_geom.nearestPoint(geom_other).asPoint()
+                        pt_o = geom_other.nearestPoint(QgsGeometry.fromPointXY(pt_s)).asPoint()
+                        dx_n = pt_o.x() - pt_s.x()
+                        dy_n = pt_o.y() - pt_s.y()
+                        dist_n = math.hypot(dx_n, dy_n)
+                        if dist_n <= 1e-12:
+                            seg_flags.append(False)
+                            continue
+                        ux = (p_b.x() - p_a.x()) / seg_len
+                        uy = (p_b.y() - p_a.y()) / seg_len
+                        nx = dx_n / dist_n
+                        ny = dy_n / dist_n
+                        dot_val = abs(ux * nx + uy * ny)
+                        seg_flags.append(dot_val <= 0.72)
+                    except Exception:
+                        seg_flags.append(False)
+
+                # Agrupar segmentos contíguos enfrentados (considerando fecho circular do anel)
+                cur_pts = []
+                ring_chains = []
+                for i, flag in enumerate(seg_flags):
+                    if flag:
+                        if not cur_pts:
+                            cur_pts = [ring[i], ring[i + 1]]
+                        else:
+                            cur_pts.append(ring[i + 1])
+                    else:
+                        if cur_pts:
+                            ring_chains.append(cur_pts)
+                            cur_pts = []
+                if cur_pts:
+                    ring_chains.append(cur_pts)
+
+                # Unir primeiro e último bloco se o anel fechar exatamente numa cadeia contínua
+                if len(ring_chains) >= 2 and seg_flags and seg_flags[0] and seg_flags[-1]:
+                    first_c = ring_chains[0]
+                    last_c = ring_chains[-1]
+                    if math.hypot(last_c[-1].x() - first_c[0].x(), last_c[-1].y() - first_c[0].y()) <= 1e-9:
+                        ring_chains[0] = last_c[:-1] + first_c
+                        ring_chains.pop()
+
+                for ch in ring_chains:
+                    if len(ch) >= 2:
+                        chains.append(ch)
+            return chains
+
+        def _trim_chain_to_span(chain_pts, other_pts, dist_limit):
+            if len(chain_pts) < 2 or len(other_pts) < 2:
+                return chain_pts
+            line_g = QgsGeometry.fromPolylineXY(chain_pts)
+            total_len = line_g.length()
+            if total_len <= 1e-12:
+                return chain_pts
+
+            # Verificar se as extremidades da cadeia já estão dentro da distância limite
+            p_start = chain_pts[0]
+            p_end = chain_pts[-1]
+            other_g = QgsGeometry.fromPolylineXY(other_pts)
+            try:
+                d_start = other_g.distance(QgsGeometry.fromPointXY(p_start))
+                d_end = other_g.distance(QgsGeometry.fromPointXY(p_end))
+            except Exception:
+                return chain_pts
+
+            if d_start <= dist_limit * 1.15 and d_end <= dist_limit * 1.15:
+                return chain_pts
+
+            # Projetar as extremidades da cadeia oposta sobre esta cadeia para recortar excessos de segmentos longos
+            t_vals = []
+            for pt in (other_pts[0], other_pts[-1]):
+                try:
+                    t = line_g.lineLocatePoint(QgsGeometry.fromPointXY(pt))
+                    if t >= 0:
+                        t_vals.append(t)
+                except Exception as _exc:
+                    _ignore_exc(_exc)
+
+            if len(t_vals) < 2:
+                return chain_pts
+
+            t_min = min(t_vals)
+            t_max = max(t_vals)
+            if t_max - t_min <= 1e-9:
+                return chain_pts
+
+            if d_start <= dist_limit * 1.15:
+                t_min = 0.0
+            if d_end <= dist_limit * 1.15:
+                t_max = total_len
+
+            # Construir sub-cadeia preservando os vértices reais dentro de [t_min, t_max]
+            trimmed = []
+            try:
+                pt_a = line_g.interpolate(t_min).asPoint()
+                trimmed.append(QgsPointXY(pt_a.x(), pt_a.y()))
+                cum_d = 0.0
+                for idx_v in range(1, len(chain_pts) - 1):
+                    seg_d = math.hypot(
+                        chain_pts[idx_v].x() - chain_pts[idx_v - 1].x(),
+                        chain_pts[idx_v].y() - chain_pts[idx_v - 1].y(),
+                    )
+                    cum_d += seg_d
+                    if t_min + 1e-9 < cum_d < t_max - 1e-9:
+                        trimmed.append(chain_pts[idx_v])
+                pt_b = line_g.interpolate(t_max).asPoint()
+                trimmed.append(QgsPointXY(pt_b.x(), pt_b.y()))
+            except Exception:
+                return chain_pts
+
+            return trimmed if len(trimmed) >= 2 else chain_pts
 
         try:
             valid_geoms = []
@@ -2511,9 +2658,7 @@ class QGISTopologyFixerDock(QDockWidget):
             union_all = QgsGeometry.unaryUnion(valid_geoms)
             if not union_all or union_all.isEmpty():
                 return gaps
-            union_boundary = _get_geometry_boundary(union_all)
 
-            poly_gaps = []
             seen_wkts = set()
             seen_geoms = []
 
@@ -2559,7 +2704,7 @@ class QGISTopologyFixerDock(QDockWidget):
                     except Exception as _exc:
                         _ignore_exc(_exc)
 
-            # --- MÉTODO 2: Pairwise Exact Slit Gap Engine (Delimitado ao Domínio Mútuo Enfrentado) ---
+            # --- MÉTODO 2: Direct Vertex-to-Vertex Facing Engine (Fecho direto entre vértices das estremas) ---
             spatial_index = QgsSpatialIndex()
             feat_dict = {}
             for idx, g in enumerate(valid_geoms):
@@ -2591,89 +2736,62 @@ class QGISTopologyFixerDock(QDockWidget):
 
                     if 0 < d <= max_dist:
                         try:
-                            # 1. Geometrias enfrentadas
-                            g1_b_search = g1.buffer(max_dist * 1.5, 5)
-                            g2_b_search = g2.buffer(max_dist * 1.5, 5)
-
-                            g1_facing = g1.intersection(g2_b_search)
-                            g2_facing = g2.intersection(g1_b_search)
-
-                            if not g1_facing or g1_facing.isEmpty() or not g2_facing or g2_facing.isEmpty():
+                            chains1 = _facing_chains(g1, g2, max_dist)
+                            chains2 = _facing_chains(g2, g1, max_dist)
+                            if not chains1 or not chains2:
                                 continue
 
-                            b1 = g1_facing.boundingBox()
-                            b2 = g2_facing.boundingBox()
+                            for c1 in chains1:
+                                c1_geom = QgsGeometry.fromPolylineXY(c1)
+                                best_c2 = None
+                                best_d = 999.0
+                                for c2 in chains2:
+                                    c2_geom = QgsGeometry.fromPolylineXY(c2)
+                                    d_c = c1_geom.distance(c2_geom)
+                                    if d_c <= max_dist and d_c < best_d:
+                                        best_d = d_c
+                                        best_c2 = c2
 
-                            # 2. Calcular o domínio mútuo de projeção (clip_box) sem triângulos nas extremidades
-                            dx = max(0.0, min(b1.xMaximum(), b2.xMaximum()) - max(b1.xMinimum(), b2.xMinimum()))
-                            dy = max(0.0, min(b1.yMaximum(), b2.yMaximum()) - max(b1.yMinimum(), b2.yMinimum()))
-
-                            if dy >= dx: # Fenda vertical (extensão ao longo de Y)
-                                min_x = min(b1.xMinimum(), b2.xMinimum())
-                                max_x = max(b1.xMaximum(), b2.xMaximum())
-                                min_y = max(b1.yMinimum(), b2.yMinimum()) # Mútuo min Y
-                                max_y = min(b1.yMaximum(), b2.yMaximum()) # Mútuo max Y
-                            else: # Fenda horizontal (extensão ao longo de X)
-                                min_x = max(b1.xMinimum(), b2.xMinimum()) # Mútuo min X
-                                max_x = min(b1.xMaximum(), b2.xMaximum()) # Mútuo max X
-                                min_y = min(b1.yMinimum(), b2.yMinimum())
-                                max_y = max(b1.yMaximum(), b2.yMaximum())
-
-                            if min_x >= max_x or min_y >= max_y:
-                                continue
-
-                            clip_rect = QgsRectangle(min_x, min_y, max_x, max_y)
-                            clip_box_geom = QgsGeometry.fromRect(clip_rect)
-
-                            # 3. Buffers de cap plano (CapFlat=2, JoinStyleMiter=2)
-                            cap_flat = Qgis.EndCapStyle.Flat if hasattr(Qgis, 'EndCapStyle') else 2
-                            join_miter = Qgis.JoinStyle.Miter if hasattr(Qgis, 'JoinStyle') else 2
-                            b1_geom = g1.buffer(max_dist, 5, cap_flat, join_miter, 2.0)
-                            b2_geom = g2.buffer(max_dist, 5, cap_flat, join_miter, 2.0)
-
-                            if not b1_geom or b1_geom.isEmpty() or not b2_geom or b2_geom.isEmpty():
-                                continue
-
-                            inter_b = b1_geom.intersection(b2_geom)
-                            if not inter_b or inter_b.isEmpty():
-                                continue
-
-                            gap_raw = inter_b.difference(g1).difference(g2)
-                            if not gap_raw or gap_raw.isEmpty():
-                                continue
-
-                            exact_gap = gap_raw.intersection(clip_box_geom)
-                            if not exact_gap or exact_gap.isEmpty():
-                                continue
-
-                            cand_polys = self.extract_all_polygons(exact_gap)
-                            for cand in cand_polys:
-                                if not cand or cand.isEmpty():
+                                if not best_c2:
                                     continue
-                                area_m2 = self.get_area_m2(cand, target_layer)
-                                if area_m2 >= min_area_tol:
-                                    # VERIFICAÇÃO DECISIVA DE PERÍMETRO COMPARTILHADO (Ratio >= 0.70)
-                                    cand_border = _get_geometry_boundary(cand)
-                                    if cand_border and not cand_border.isEmpty() and cand_border.length() > 0:
-                                        if union_boundary and not union_boundary.isEmpty():
-                                            inter_border = cand_border.intersection(union_boundary)
-                                            if inter_border and not inter_border.isEmpty():
-                                                shared_len = inter_border.length()
-                                                total_len = cand_border.length()
-                                                ratio = shared_len / total_len if total_len > 0 else 0.0
-                                                # Descartar triângulos e artefatos de buffer nas extremidades (ratio < 0.70)
-                                                if ratio < 0.70:
-                                                    continue
 
-                                    # Descartar se sobrepuser a feição da camada em > 50%
-                                    if union_all.intersects(cand):
-                                        try:
-                                            inter_u = cand.intersection(union_all)
-                                            if inter_u and not inter_u.isEmpty():
-                                                if (self.get_area_m2(inter_u, target_layer) / area_m2) > 0.5:
-                                                    continue
-                                        except Exception as _exc:
-                                            _ignore_exc(_exc)
+                                pts1 = _trim_chain_to_span(c1, best_c2, max_dist)
+                                pts2 = _trim_chain_to_span(best_c2, pts1, max_dist)
+                                if len(pts1) < 2 or len(pts2) < 2:
+                                    continue
+
+                                # Escolher orientação sem cruzamento (fecho direto vértice-a-vértice nas extremidades)
+                                d_rev = (
+                                    math.hypot(pts1[-1].x() - pts2[-1].x(), pts1[-1].y() - pts2[-1].y())
+                                    + math.hypot(pts2[0].x() - pts1[0].x(), pts2[0].y() - pts1[0].y())
+                                )
+                                d_dir = (
+                                    math.hypot(pts1[-1].x() - pts2[0].x(), pts1[-1].y() - pts2[0].y())
+                                    + math.hypot(pts2[-1].x() - pts1[0].x(), pts2[-1].y() - pts1[0].y())
+                                )
+
+                                if d_rev <= d_dir:
+                                    ring_pts = list(pts1) + list(reversed(pts2)) + [pts1[0]]
+                                else:
+                                    ring_pts = list(pts1) + list(pts2) + [pts1[0]]
+
+                                raw_gap = QgsGeometry.fromPolygonXY([ring_pts])
+                                raw_gap = self.make_valid_polygon_geom(raw_gap)
+                                if not raw_gap or raw_gap.isEmpty():
+                                    continue
+
+                                # Remover qualquer eventual interseção com polígonos existentes da camada
+                                clean_gap = raw_gap.difference(union_all)
+                                if not clean_gap or clean_gap.isEmpty():
+                                    continue
+
+                                cand_polys = self.extract_all_polygons(clean_gap)
+                                for cand in cand_polys:
+                                    if not cand or cand.isEmpty():
+                                        continue
+                                    area_m2 = self.get_area_m2(cand, target_layer)
+                                    if area_m2 < min_area_tol:
+                                        continue
 
                                     # De-duplicação espacial
                                     is_dup = False
