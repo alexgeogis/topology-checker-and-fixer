@@ -35,9 +35,28 @@ except ImportError:
 from qgis.core import (
     QgsProject, QgsVectorLayer, QgsFeature, QgsGeometry, QgsRectangle,
     QgsCoordinateTransform, QgsWkbTypes, QgsSpatialIndex, QgsDistanceArea,
-    QgsPointXY, QgsSnappingConfig, QgsTolerance
+    QgsPointXY, QgsSnappingConfig, QgsTolerance, Qgis
 )
 from qgis.gui import QgsRubberBand, QgsMapTool, QgsSnapIndicator
+def _get_geometry_boundary(geom):
+    if not geom or geom.isEmpty():
+        return QgsGeometry()
+    try:
+        cg = geom.constGet()
+        if cg is not None and hasattr(cg, 'boundary'):
+            b = cg.boundary()
+            if b is not None:
+                return QgsGeometry(b)
+    except Exception as _exc:
+        _ignore_exc(_exc)
+    try:
+        b = geom.convertToType(QgsWkbTypes.GeometryType.LineGeometry, False)
+        if b and not b.isEmpty():
+            return b
+    except Exception as _exc:
+        _ignore_exc(_exc)
+    return QgsGeometry()
+
 def _ignore_exc(_exc):
     return None
 
@@ -1214,7 +1233,6 @@ class QGISTopologyFixerDock(QDockWidget):
             if gt == QgsWkbTypes.GeometryType.LineGeometry:
                 return True
             try:
-                from qgis.core import Qgis
                 if gt == Qgis.GeometryType.Line:
                     return True
             except Exception as _exc:
@@ -1235,7 +1253,6 @@ class QGISTopologyFixerDock(QDockWidget):
             if gt == QgsWkbTypes.GeometryType.PolygonGeometry:
                 return True
             try:
-                from qgis.core import Qgis
                 if gt == Qgis.GeometryType.Polygon:
                     return True
             except Exception as _exc:
@@ -1256,7 +1273,6 @@ class QGISTopologyFixerDock(QDockWidget):
             if gt == QgsWkbTypes.GeometryType.PointGeometry:
                 return True
             try:
-                from qgis.core import Qgis
                 if gt == Qgis.GeometryType.Point:
                     return True
             except Exception as _exc:
@@ -2495,7 +2511,7 @@ class QGISTopologyFixerDock(QDockWidget):
             union_all = QgsGeometry.unaryUnion(valid_geoms)
             if not union_all or union_all.isEmpty():
                 return gaps
-            union_boundary = union_all.boundary()
+            union_boundary = _get_geometry_boundary(union_all)
 
             poly_gaps = []
             seen_wkts = set()
@@ -2610,8 +2626,10 @@ class QGISTopologyFixerDock(QDockWidget):
                             clip_box_geom = QgsGeometry.fromRect(clip_rect)
 
                             # 3. Buffers de cap plano (CapFlat=2, JoinStyleMiter=2)
-                            b1_geom = g1.buffer(max_dist, 5, QgsGeometry.EndCapStyle.CapFlat, QgsGeometry.JoinStyle.JoinStyleMiter, 2.0)
-                            b2_geom = g2.buffer(max_dist, 5, QgsGeometry.EndCapStyle.CapFlat, QgsGeometry.JoinStyle.JoinStyleMiter, 2.0)
+                            cap_flat = Qgis.EndCapStyle.Flat if hasattr(Qgis, 'EndCapStyle') else 2
+                            join_miter = Qgis.JoinStyle.Miter if hasattr(Qgis, 'JoinStyle') else 2
+                            b1_geom = g1.buffer(max_dist, 5, cap_flat, join_miter, 2.0)
+                            b2_geom = g2.buffer(max_dist, 5, cap_flat, join_miter, 2.0)
 
                             if not b1_geom or b1_geom.isEmpty() or not b2_geom or b2_geom.isEmpty():
                                 continue
@@ -2635,7 +2653,7 @@ class QGISTopologyFixerDock(QDockWidget):
                                 area_m2 = self.get_area_m2(cand, target_layer)
                                 if area_m2 >= min_area_tol:
                                     # VERIFICAÇÃO DECISIVA DE PERÍMETRO COMPARTILHADO (Ratio >= 0.70)
-                                    cand_border = cand.boundary()
+                                    cand_border = _get_geometry_boundary(cand)
                                     if cand_border and not cand_border.isEmpty() and cand_border.length() > 0:
                                         if union_boundary and not union_boundary.isEmpty():
                                             inter_border = cand_border.intersection(union_boundary)
