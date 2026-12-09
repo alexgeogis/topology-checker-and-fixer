@@ -1,6 +1,6 @@
 # Topology Checker & Fixer (QGIS Plugin)
 
-**Topology Checker & Fixer** is a native PyQGIS plugin for interactive topological auditing, visual map diagnostics, and automated single/group/batch geometry remediation across **Point**, **Line**, and **Polygon** vector layers.
+**Topology Checker & Fixer** is a PyQGIS plugin for interactive topological auditing, visual map diagnostics, and automated single/group/batch geometry remediation across **Point**, **Line**, and **Polygon** vector layers.
 
 ## Features
 
